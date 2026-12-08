@@ -10,6 +10,91 @@ Everything runs locally. No cloud resources are used.
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    client["cmd/client<br/>start · approve signal · status query"]
+
+    subgraph temporal["Temporal dev server · :7233 · UI :8233"]
+        tq[["task queue<br/>cross-border-transfer"]]
+        hist[("event history<br/>SQLite")]
+    end
+
+    subgraph worker["cmd/worker · stateless, kill any time"]
+        wf["workflow code<br/>deterministic orchestration only"]
+        act["activities<br/>all side effects + Idempotency-Key"]
+    end
+
+    subgraph bank["cmd/mockbank · :8099 · separate process"]
+        ledger["ledger balances"]
+        fx["FX desk"]
+        partner["partner bank"]
+        notify["notifications"]
+        idem[("idempotency-key cache")]
+    end
+
+    client -- "gRPC: start / signal / query" --> temporal
+    worker -. "long-poll workflow + activity tasks" .-> tq
+    wf -- "commands: schedule activity, timer" --> hist
+    act -- "HTTP + Idempotency-Key" --> bank
+```
+
+Workflow steps (`internal/transfer/workflow.go`):
+
+```mermaid
+flowchart TD
+    start(["start: TransferInput"]) --> ver{"GetVersion<br/>sanctions-screening"}
+    ver -- "v1 (new runs)" --> screen["ScreenSanctions"]
+    ver -- "DefaultVersion (old histories)" --> amt
+    screen -- "SANCTIONS_HIT" --> sfail(["SCREENING_FAILED"])
+    screen --> amt{"amount ≥ SGD 50,000?"}
+    amt -- "yes" --> wait["wait for signal 'approval'<br/>or 24h timer"]
+    wait -- "reject / timeout" --> rejected(["REJECTED"])
+    wait -- "approved" --> debit
+    amt -- "no" --> debit["DebitAccount"]
+    debit -- "INSUFFICIENT_FUNDS / INVALID_ACCOUNT" --> dfail(["DEBIT_FAILED<br/>nothing to compensate"])
+    debit --> fxc["ConvertFX"]
+    fxc --> credit["CreditBeneficiary<br/>(partner bank)"]
+    fxc -- "fail" --> refund
+    credit -- "permanent fail or retries exhausted" --> refund["RefundDebit<br/>compensation · unlimited retries · disconnected ctx"]
+    refund --> comp(["FAILED_COMPENSATED"])
+    credit --> notif["SendNotification<br/>best effort, 3 attempts"]
+    notif --> done(["COMPLETED"])
+
+    classDef ok fill:#d4f7dc,stroke:#2e7d32
+    classDef bad fill:#fde2e1,stroke:#c62828
+    classDef compen fill:#fff3cd,stroke:#b8860b
+    class done ok
+    class sfail,rejected,dfail bad
+    class refund,comp compen
+```
+
+Crash-and-resume (demo 4), as it actually happened:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Temporal server
+    participant W1 as worker (pid A)
+    participant B as mock bank
+    participant W2 as worker (pid B)
+    S->>W1: activity task CreditBeneficiary (attempt 1)
+    W1->>B: POST /partner/credits  key=TX-1004:credit
+    Note over W1: kill -9
+    B-->>B: 6s later: credit applied, response cached by key
+    Note over S: StartToCloseTimeout 10s expires
+    W2->>S: (restarted) poll task queue
+    S->>W2: activity task CreditBeneficiary (attempt 2)
+    W2->>B: POST /partner/credits  key=TX-1004:credit
+    B-->>W2: 200 cached (Idempotent-Replay: true, NOT re-applied)
+    W2->>S: activity completed
+    S->>W2: workflow task (after sticky-queue timeout ~5s)
+    Note over W2: replay history 1–27, then schedule Notify
+    W2->>S: workflow completed
+```
+
+<details>
+<summary>Plain-text version</summary>
+
 ```
                        ┌───────────────────────────── Temporal dev server (:7233, UI :8233) ──┐
  cmd/client ──start──▶ │  workflow CrossBorderTransfer  ──event history (SQLite)──            │
@@ -42,6 +127,8 @@ CreditBeneficiary ┘
    │
 SendNotification (best effort, 3 attempts, never fails the transfer) ──▶ COMPLETED
 ```
+
+</details>
 
 - **Idempotency:** each activity sends `Idempotency-Key = <TransferID>:<step>`, for example `TX-1004:credit`. The key comes from business identity, never from the attempt number, so every retry of a step reuses the same key. The mock bank caches the response by key and does not re-apply the side effect. 5xx responses are not cached, so a retry recomputes them.
 - **Retries and timeouts:** every activity has `StartToCloseTimeout` (one attempt) and `ScheduleToCloseTimeout` (10 min, across all attempts). Retries start at 1s, back off ×2, cap at 30s, and stop after 10 attempts.
